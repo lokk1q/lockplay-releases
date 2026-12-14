@@ -1,47 +1,71 @@
-# Posts every published release to the Telegram channel: release text + download buttons.
-# Needs the repo secret TELEGRAM_BOT_TOKEN (the bot must be an admin of the channel).
-# Optional repo variable TELEGRAM_CHAT (default @lockplay_off).
 name: Post release to Telegram
 on:
-  release:
-    types: [published]
-  workflow_dispatch:        # re-post the latest release by hand
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Тег опубликованного релиза, например v0.9.2'
+        type: string
+        required: true
+      text:
+        description: 'Согласованный текст поста вместе с версией'
+        type: string
+        required: true
+      approved:
+        description: 'Подтверждаю отправку этого текста в канал LockPlay'
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
 jobs:
   post:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.approved && github.run_attempt == '1'
     runs-on: ubuntu-latest
     steps:
-      - name: Send to Telegram
+      - name: Send approved post
         env:
           TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT: ${{ vars.TELEGRAM_CHAT || '@lockplay_off' }}
           REPO: ${{ github.repository }}
-          TAG: ${{ github.event.release.tag_name }}
-          BODY: ${{ github.event.release.body }}
+          TAG: ${{ inputs.tag }}
+          TEXT: ${{ inputs.text }}
           GH_TOKEN: ${{ github.token }}
         shell: python
         run: |
-          import json, os, sys, urllib.request
-          token = os.environ.get("TOKEN")
-          if not token:
-              print("TELEGRAM_BOT_TOKEN is not set - nothing to do"); sys.exit(0)
-          repo, tag, body = os.environ["REPO"], os.environ.get("TAG"), os.environ.get("BODY") or ""
-          if not tag:   # manual run: take the latest release
-              req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest",
-                                           headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
-              rel = json.load(urllib.request.urlopen(req))
-              tag, body = rel["tag_name"], rel.get("body") or ""
-          base = f"https://github.com/{repo}/releases/download/{tag}"
-          text = body.strip()[:3900] or f"LockPlay {tag}"
-          text += "\n\nуже стоит 0.4.0+? плеер сам предложит обновиться"
-          markup = {"inline_keyboard": [
-              [{"text": "⬇ Windows", "url": f"{base}/LockPlay-windows.zip"},
-               {"text": "⬇ Linux (AppImage)", "url": f"{base}/LockPlay-x86_64.AppImage"}],
-              [{"text": "Что нового на GitHub", "url": f"https://github.com/{repo}/releases/tag/{tag}"}]]}
-          data = json.dumps({"chat_id": os.environ["CHAT"], "text": text, "reply_markup": markup,
+          import json, os, re, urllib.request as http
+          tag, text = os.environ["TAG"], os.environ["TEXT"].strip()
+          token, repo = os.environ["TOKEN"], os.environ["REPO"]
+          if not token or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+              raise SystemExit("Missing Telegram secret or invalid release tag")
+          if not text.startswith("LockPlay " + tag[1:] + "\n") or len(text) > 4000:
+              raise SystemExit("Check the first line and post length")
+          req = http.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+                             headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+          with http.urlopen(req, timeout=30) as response:
+              release = json.load(response)
+          if release["draft"] or release["prerelease"] or release["tag_name"] != tag:
+              raise SystemExit("Release must be public and stable")
+          assets = {x["name"]: x["browser_download_url"] for x in release["assets"] if x["state"] == "uploaded"}
+          buttons = []
+          for options in [
+              [("⬇ Windows", "LockPlay-windows.zip"), ("⬇ Linux (AppImage)", "LockPlay-x86_64.AppImage")],
+              [("⬇ iPhone (IPA)", f"LockPlay-iOS-{tag[1:]}-unsigned.ipa")],
+              [("iLoader · Windows", "iLoader-LockPlay-Windows-x64.zip"), ("iLoader · Linux", "iLoader-LockPlay-Linux-x64.tar.gz")],
+          ]:
+              row = [{"text": title, "url": assets[name]} for title, name in options if name in assets]
+              if row:
+                  buttons.append(row)
+          buttons.append([{"text": "Что нового на GitHub", "url": release["html_url"]}])
+          data = json.dumps({"chat_id": os.environ["CHAT"], "text": text,
+                             "reply_markup": {"inline_keyboard": buttons},
                              "link_preview_options": {"is_disabled": True}}).encode()
-          req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data,
-                                       headers={"Content-Type": "application/json"})
+          req = http.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data,
+                             headers={"Content-Type": "application/json"})
           try:
-              print(json.load(urllib.request.urlopen(req)).get("ok"))
-          except urllib.error.HTTPError as e:
-              print("Telegram error:", e.code, e.read().decode()[:300]); sys.exit(1)
+              with http.urlopen(req, timeout=30) as response:
+                  result = json.load(response)
+          except Exception:
+              raise SystemExit("Check the channel before trying again") from None
+          if not result.get("ok"):
+              raise SystemExit("Telegram rejected the message")
+          print("Published message", result["result"]["message_id"])
